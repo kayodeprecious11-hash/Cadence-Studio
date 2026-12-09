@@ -4,7 +4,7 @@
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
   "functions": {
-    "api/tts.ts": {
+    "api/tts.js": {
       "maxDuration": 60
     }
   },

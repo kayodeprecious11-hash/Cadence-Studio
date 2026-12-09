@@ -4,13 +4,11 @@ export const DEFAULT_TTS_MODEL_FALLBACK_ORDER = [
   'gemini-3.8-flash-tts',
   'gemini-3.8-flash-lite-tts',
   'gemini-2.5-flash-preview-tts',
-] as const;
+];
 
-type AllowedTtsModel = (typeof DEFAULT_TTS_MODEL_FALLBACK_ORDER)[number];
+const ALLOWED_MODELS = new Set(DEFAULT_TTS_MODEL_FALLBACK_ORDER);
 
-const ALLOWED_MODELS = new Set<string>(DEFAULT_TTS_MODEL_FALLBACK_ORDER);
-
-const ALLOWED_VOICES = new Set<string>([
+const ALLOWED_VOICES = new Set([
   'Charon',
   'Kore',
   'Puck',
@@ -46,55 +44,20 @@ const ALLOWED_VOICES = new Set<string>([
 const MAX_SCRIPT_CHUNK_CHARS = 6000;
 const MAX_STYLE_INSTRUCTION_CHARS = 500;
 
-interface SpeakerEntry {
-  name?: string;
-  voice?: string;
-}
+let cachedTtsClient = null;
+let cachedApiKey = undefined;
 
-interface SpeakerConfigPayload {
-  mode?: 'single' | 'dialogue';
-  speakerA?: SpeakerEntry;
-  speakerB?: SpeakerEntry;
-}
+function getServerTtsClient() {
+  const apiKey = typeof process.env.GEMINI_API_KEY === 'string'
+    ? process.env.GEMINI_API_KEY.trim()
+    : '';
 
-interface TtsRequestBody {
-  scriptChunk?: string;
-  text?: string;
-  voice?: string;
-  styleInstruction?: string;
-  speakerConfig?: SpeakerConfigPayload;
-  modelFallbackList?: string[];
-}
-
-interface DialogueTurn {
-  speaker: 'Speaker A' | 'Speaker B';
-  text: string;
-}
-
-export interface ServerlessRequest {
-  method?: string;
-  headers: Record<string, string | string[] | undefined>;
-  body?: unknown;
-}
-
-export interface ServerlessResponse {
-  setHeader(name: string, value: string | string[]): unknown;
-  status(code: number): ServerlessResponse;
-  json(payload: unknown): unknown;
-}
-
-let cachedTtsClient: GoogleGenAI | null = null;
-let cachedApiKey: string | undefined;
-
-function getServerTtsClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
-    throw Object.assign(
-      new Error(
-        'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your Vercel Project Environment Variables (or Settings > Secrets in preview).'
-      ),
-      { status: 500 }
+    const err = new Error(
+      'GEMINI_API_KEY is not configured on the server. Set GEMINI_API_KEY in your Vercel Project Environment Variables (or Settings > Secrets in preview).'
     );
+    err.status = 500;
+    throw err;
   }
 
   if (!cachedTtsClient || cachedApiKey !== apiKey) {
@@ -113,22 +76,18 @@ function getServerTtsClient(): GoogleGenAI {
   return cachedTtsClient;
 }
 
-function getHeaderString(
-  headers: Record<string, string | string[] | undefined>,
-  name: string
-): string {
+function getHeaderString(headers, name) {
+  if (!headers) return '';
   const value = headers[name] ?? headers[name.toLowerCase()];
   if (Array.isArray(value)) return value[0] ?? '';
   return typeof value === 'string' ? value : '';
 }
 
-function verifySameOrigin(req: ServerlessRequest): boolean {
+function verifySameOrigin(req) {
   const originHeader = getHeaderString(req.headers, 'origin').trim();
   const refererHeader = getHeaderString(req.headers, 'referer').trim();
   const sourceHeader = originHeader || refererHeader;
 
-  // Non-browser health checks / server-to-server calls with neither Origin nor Referer
-  // are only blocked if cross-origin headers are explicitly mismatched.
   if (!sourceHeader) return true;
 
   let sourceHost = '';
@@ -138,7 +97,7 @@ function verifySameOrigin(req: ServerlessRequest): boolean {
     return false;
   }
 
-  const allowedHosts = new Set<string>();
+  const allowedHosts = new Set();
   const forwardedHost = getHeaderString(req.headers, 'x-forwarded-host');
   const host = getHeaderString(req.headers, 'host');
 
@@ -158,30 +117,30 @@ function verifySameOrigin(req: ServerlessRequest): boolean {
   return allowedHosts.has(sourceHost);
 }
 
-function parseBody(rawBody: unknown): TtsRequestBody | null {
+function parseBody(rawBody) {
   if (!rawBody) return null;
   if (typeof rawBody === 'string') {
     try {
       const parsed = JSON.parse(rawBody);
-      return parsed && typeof parsed === 'object' ? (parsed as TtsRequestBody) : null;
+      return parsed && typeof parsed === 'object' ? parsed : null;
     } catch {
       return null;
     }
   }
   if (typeof rawBody === 'object') {
-    return rawBody as TtsRequestBody;
+    return rawBody;
   }
   return null;
 }
 
-function validateVoice(value: unknown, fallback: string): string | null {
+function validateVoice(value, fallback) {
   if (value === undefined || value === null || value === '') return fallback;
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   return ALLOWED_VOICES.has(trimmed) ? trimmed : null;
 }
 
-function resolveModelFallbackList(requested: unknown): AllowedTtsModel[] | null {
+function resolveModelFallbackList(requested) {
   if (requested === undefined || requested === null) {
     return [...DEFAULT_TTS_MODEL_FALLBACK_ORDER];
   }
@@ -189,12 +148,12 @@ function resolveModelFallbackList(requested: unknown): AllowedTtsModel[] | null 
     return null;
   }
 
-  const validated: AllowedTtsModel[] = [];
+  const validated = [];
   for (const item of requested) {
     if (typeof item !== 'string' || !ALLOWED_MODELS.has(item.trim())) {
       return null;
     }
-    const model = item.trim() as AllowedTtsModel;
+    const model = item.trim();
     if (!validated.includes(model)) {
       validated.push(model);
     }
@@ -203,10 +162,10 @@ function resolveModelFallbackList(requested: unknown): AllowedTtsModel[] | null 
   return validated.length > 0 ? validated : null;
 }
 
-function parseDialogueTurns(rawText: string): DialogueTurn[] {
+function parseDialogueTurns(rawText) {
   const lines = rawText.split(/\r?\n/);
-  const turns: DialogueTurn[] = [];
-  let activeSpeaker: 'Speaker A' | 'Speaker B' = 'Speaker A';
+  const turns = [];
+  let activeSpeaker = 'Speaker A';
 
   const speakerRegex = /^\s*(Speaker\s*A|Speaker\s*B|A|B)\s*:\s*(.*)$/i;
 
@@ -238,13 +197,12 @@ function parseDialogueTurns(rawText: string): DialogueTurn[] {
   return turns;
 }
 
-function isRateLimitError(err: unknown): boolean {
+function isRateLimitError(err) {
   if (!err || typeof err !== 'object') return false;
-  const record = err as Record<string, unknown>;
-  const status = Number(record.status ?? record.statusCode ?? record.code);
+  const status = Number(err.status ?? err.statusCode ?? err.code);
   if (status === 429) return true;
 
-  const message = String(record.message ?? '').toLowerCase();
+  const message = String(err.message ?? '').toLowerCase();
   return (
     message.includes('429') ||
     message.includes('resource_exhausted') ||
@@ -254,13 +212,12 @@ function isRateLimitError(err: unknown): boolean {
   );
 }
 
-function extractSafeError(err: unknown): { status: number; message: string } {
+function extractSafeError(err) {
   if (err && typeof err === 'object') {
-    const record = err as Record<string, unknown>;
-    const rawStatus = Number(record.status ?? record.statusCode ?? record.code);
+    const rawStatus = Number(err.status ?? err.statusCode ?? err.code);
     const status =
       Number.isFinite(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
-    const rawMessage = typeof record.message === 'string' ? record.message.trim() : '';
+    const rawMessage = typeof err.message === 'string' ? err.message.trim() : '';
 
     if (status === 400 || status === 403 || status === 429 || status === 502) {
       return {
@@ -283,32 +240,21 @@ function extractSafeError(err: unknown): { status: number; message: string } {
   return { status: 500, message: 'Unexpected server error during TTS synthesis.' };
 }
 
-async function synthesizeWithModel(
-  ttsAi: GoogleGenAI,
-  model: AllowedTtsModel,
-  params: {
-    scriptChunk: string;
-    mode: 'single' | 'dialogue';
-    voice: string;
-    speakerAVoice: string;
-    speakerBVoice: string;
-    styleInstruction: string;
-  }
-): Promise<{ audioBase64: string; mimeType: string }> {
+async function synthesizeWithModel(ttsAi, model, params) {
   const isV38Model = model === 'gemini-3.8-flash-tts' || model === 'gemini-3.8-flash-lite-tts';
   const style = params.styleInstruction;
 
-  let contents: unknown;
-  let speechConfig: Record<string, unknown>;
+  let contents;
+  let speechConfig;
 
   if (params.mode === 'dialogue') {
     const turns = parseDialogueTurns(params.scriptChunk);
     const uniqueSpeakers = new Set(turns.map((t) => t.speaker));
 
     if (turns.length === 0) {
-      throw Object.assign(new Error('Dialogue segment contains no speakable text.'), {
-        status: 400,
-      });
+      const err = new Error('Dialogue segment contains no speakable text.');
+      err.status = 400;
+      throw err;
     }
 
     if (uniqueSpeakers.size === 1) {
@@ -411,11 +357,11 @@ async function synthesizeWithModel(
 
   const response = await ttsAi.models.generateContent({
     model,
-    contents: contents as Parameters<typeof ttsAi.models.generateContent>[0]['contents'],
+    contents,
     config: {
       responseModalities: ['AUDIO'],
       speechConfig,
-    } as Parameters<typeof ttsAi.models.generateContent>[0]['config'],
+    },
   });
 
   const parts = response.candidates?.[0]?.content?.parts ?? [];
@@ -423,10 +369,9 @@ async function synthesizeWithModel(
   const inlineData = audioPart?.inlineData;
 
   if (!inlineData?.data) {
-    throw Object.assign(
-      new Error(`Model ${model} returned no audio payload for this segment.`),
-      { status: 502 }
-    );
+    const err = new Error(`Model ${model} returned no audio payload for this segment.`);
+    err.status = 502;
+    throw err;
   }
 
   return {
@@ -435,7 +380,7 @@ async function synthesizeWithModel(
   };
 }
 
-export default async function handler(req: ServerlessRequest, res: ServerlessResponse) {
+export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
 
@@ -500,7 +445,7 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
     return;
   }
 
-  let ttsAi: GoogleGenAI;
+  let ttsAi;
   try {
     ttsAi = getServerTtsClient();
   } catch (err) {
@@ -509,8 +454,8 @@ export default async function handler(req: ServerlessRequest, res: ServerlessRes
     return;
   }
 
-  const fallbackTrail: Array<{ model: string; reason: string }> = [];
-  let lastError: unknown = null;
+  const fallbackTrail = [];
+  let lastError = null;
 
   for (let i = 0; i < fallbackOrder.length; i++) {
     const model = fallbackOrder[i];
